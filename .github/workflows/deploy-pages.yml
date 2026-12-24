@@ -1,0 +1,109 @@
+name: Deploy Christmas Tree to GitHub Pages
+
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  pages: write
+  id-token: write
+
+concurrency:
+  group: pages
+  cancel-in-progress: true
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Setup Node
+        uses: actions/setup-node@v4
+        with:
+          node-version: '20'
+
+      - name: Enable GitHub Pages (workflow source)
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          code=$(curl -s -o /dev/null -w "%{http_code}" -H "Authorization: Bearer $GH_TOKEN" -H "Accept: application/vnd.github+json" "https://api.github.com/repos/$GITHUB_REPOSITORY/pages")
+          echo "Pages status: $code"
+          if [ "$code" = "404" ]; then
+            curl -sSL -X POST -H "Authorization: Bearer $GH_TOKEN" -H "Accept: application/vnd.github+json" "https://api.github.com/repos/$GITHUB_REPOSITORY/pages" -d '{"build_type":"workflow"}' || true
+          else
+            curl -sSL -X PUT -H "Authorization: Bearer $GH_TOKEN" -H "Accept: application/vnd.github+json" "https://api.github.com/repos/$GITHUB_REPOSITORY/pages" -d '{"build_type":"workflow"}' || true
+          fi
+
+      - name: Assemble complete site with all offline features
+        run: |
+          set -euo pipefail
+          mkdir -p _site
+          curl -fL --retry 3 --retry-delay 2 "https://media.doubao.com/space/api/box/stream/download/all_by_mount_point/Xv2SbdvHwo7I7BxQ0VNc1fl1nId" -o /tmp/site-bundle.tar.gz
+          tar -xzf /tmp/site-bundle.tar.gz -C _site
+
+          mkdir -p _deps
+          cd _deps
+          npm pack three@0.160.0 @mediapipe/tasks-vision@0.10.3
+          mkdir three mp
+          tar -xzf three-0.160.0.tgz -C three
+          tar -xzf mediapipe-tasks-vision-0.10.3.tgz -C mp
+
+          mkdir -p ../_site/vendor/three/examples ../_site/vendor/mediapipe/wasm
+          cp three/package/build/three.module.js ../_site/vendor/three/three.module.js
+          cp -r three/package/examples/jsm ../_site/vendor/three/examples/jsm
+          cp mp/package/vision_bundle.mjs ../_site/vendor/mediapipe/vision_bundle.mjs
+          cp mp/package/wasm/* ../_site/vendor/mediapipe/wasm/
+          curl -fL --retry 3 "https://storage.googleapis.com/mediapipe-models/hand_landmarker/hand_landmarker/float16/1/hand_landmarker.task" -o ../_site/vendor/mediapipe/hand_landmarker.task
+          cd ..
+
+          python3 - <<'PYEOF'
+          import hashlib, json, os
+          site = '_site'
+          checks = {
+              'index.html': '74f8ffc4ffa3ee7f3bc2d1a699dbb00069f91d3a3e90e8b557d4c62a3ed8851f',
+              'js/interact.js': 'f86ab32d34dd4fb8a2f2c3464de8bd4538da6862417e4b8a95315d297cd259d1',
+              'js/musicLib.js': 'a7c8f8c5d1cef16410621103ddff7e75f069b70d2664c0e4324ce922c96a803a',
+              'assets/fonts/GreatVibes-Regular.woff2': 'c59dc73d29daf142ef2431f455d21464172374aa750d793a79d608735db2d856',
+              'photos/4.jpg': '71e36e040c0b462c6db90a41d824e4c42f7d282e6d8fd43e5024e686db1d999e',
+              'vendor/three/three.module.js': '76dea8151bc9352aef3528b4262e249b2604f62543828328db978d060d61a495',
+              'vendor/mediapipe/wasm/vision_wasm_internal.wasm': '3431f70071f3980bf13e638551e9bb333335223e35542ee768db06501f7a26f2',
+          }
+          for rel, want in checks.items():
+              p = os.path.join(site, rel)
+              got = hashlib.sha256(open(p, 'rb').read()).hexdigest()
+              assert got == want, f'Hash mismatch for {rel}: {got}'
+              print('OK', rel)
+
+          pdir = os.path.join(site, 'photos')
+          files = [f for f in os.listdir(pdir) if f.lower().endswith(('.jpg', '.jpeg', '.png', '.webp'))]
+          files.sort(key=lambda x: int(x.split('.')[0]) if x.split('.')[0].isdigit() else 9999)
+          with open(os.path.join(pdir, 'manifest.json'), 'w', encoding='utf-8') as f:
+              json.dump(files, f, ensure_ascii=False, indent=2)
+          print('Photo manifest count:', len(files))
+
+          open(os.path.join(site, '.nojekyll'), 'w').close()
+          assert len(files) == 20
+          assert os.path.getsize(os.path.join(site, 'vendor/mediapipe/hand_landmarker.task')) == 7819105
+          PYEOF
+
+      - name: Configure Pages
+        uses: actions/configure-pages@v5
+
+      - name: Upload Pages artifact
+        uses: actions/upload-pages-artifact@v3
+        with:
+          path: ./_site
+
+  deploy:
+    needs: build
+    runs-on: ubuntu-latest
+    environment:
+      name: github-pages
+      url: ${{ steps.deployment.outputs.page_url }}
+    steps:
+      - id: deployment
+        uses: actions/deploy-pages@v4
